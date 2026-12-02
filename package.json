@@ -15,12 +15,12 @@
     "nodemailer": "^10.6.1",
     "oidc-provider": "9.7.1",
     "openid-client": "6.9.1",
-    "postgres": "^4.2.0"
+    "postgres": "^4.2.0",
+    "tsx": "^4.20.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
     "@types/nodemailer": "^8.0.2",
-    "tsx": "^4.23.15",
     "typescript": "^5.9.0"
   }
 }
