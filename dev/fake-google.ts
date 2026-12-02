@@ -4,7 +4,7 @@
  */
 import Provider from 'oidc-provider'
 import { generateKeyPair, exportJWK } from 'jose'
-import express from 'express'
+import http from 'node:http'
 
 const port = Number(process.env.FAKE_GOOGLE_PORT ?? 58082)
 const issuer = process.env.FAKE_GOOGLE_ISSUER ?? `http://localhost:${port}`
@@ -41,8 +41,14 @@ const provider = new Provider(issuer, {
 }) as any
 provider.proxy = false
 
-const app = express()
-app.use(express.urlencoded({ extended: false }))
-app.get('/health', (_req, res) => res.json({ ok: true, issuer }))
-app.use(provider.callback())
-app.listen(port, '127.0.0.1', () => console.log(`fake google listening on ${issuer}`))
+const callback = provider.callback()
+const server = http.createServer((req, res) => {
+  if (req.url === '/health') {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, issuer }))
+    return
+  }
+  callback(req, res)
+})
+
+server.listen(port, '127.0.0.1', () => console.log(`fake google listening on ${issuer}`))

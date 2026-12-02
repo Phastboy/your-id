@@ -1,4 +1,4 @@
-import express from 'express'
+import { Elysia } from 'elysia'
 import { generateKeyPair, exportJWK } from 'jose'
 import { createDb } from './db'
 import { migrate } from './migrations'
@@ -6,6 +6,7 @@ import { createStore } from './store'
 import { createMailer } from './email'
 import { createProvider } from './provider'
 import { registerInteractions } from './interactions'
+import { toNodeRequest, createNodeResponse } from './node-http-bridge'
 import type { IssuerConfig } from './config'
 
 async function loadJwks(config: IssuerConfig) {
@@ -31,24 +32,36 @@ export async function createIssuerApp(config: IssuerConfig) {
   const sendMail = createMailer(config)
   const jwks = await loadJwks(config)
   const provider = createProvider(db, store, config, jwks)
+  const callback = provider.callback()
 
-  const app = express()
-  app.set('trust proxy', config.trustProxy)
-  app.use(express.urlencoded({ extended: false }))
-  app.use(express.json())
-  app.get('/health', (_req, res) => res.json({ ok: true, issuer: config.issuer }))
+  const app = new Elysia()
+    .get('/health', () => ({ ok: true, issuer: config.issuer }))
+
   registerInteractions(app, provider, db, store, sendMail, config)
-  app.use(provider.callback())
+
+  app.all('*', async ({ request }) => {
+    const req = await toNodeRequest(request)
+    const { res, done } = createNodeResponse()
+    callback(req, res, (err?: any) => {
+      if (err) {
+        console.error(err)
+        if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain' })
+        res.end('Internal Server Error')
+      } else if (!res.headersSent) {
+        res.writeHead(404, { 'content-type': 'text/plain' })
+        res.end('Not Found')
+      }
+    })
+    return done
+  })
+
   return { app, db, provider }
 }
 
 export async function startIssuer(config: IssuerConfig) {
   const { app } = await createIssuerApp(config)
   const host = process.env.HOST ?? '0.0.0.0'
-  return new Promise<ReturnType<typeof app.listen>>((resolve) => {
-    const server = app.listen(config.port, host, () => {
-      console.log(`your-id listening on ${host}:${config.port} (${config.issuer})`)
-      resolve(server)
-    })
-  })
+  app.listen({ port: config.port, hostname: host })
+  console.log(`your-id listening on ${host}:${config.port} (${config.issuer})`)
+  return app
 }

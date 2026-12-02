@@ -1,5 +1,5 @@
 import type { SQL } from 'bun'
-import type express from 'express'
+import type { Elysia } from 'elysia'
 import {
   allowInsecureRequests, authorizationCodeGrant, buildAuthorizationUrl, calculatePKCECodeChallenge,
   discovery, randomNonce, randomPKCECodeVerifier, randomState,
@@ -7,6 +7,7 @@ import {
 import type { default as Provider } from 'oidc-provider'
 import { randomToken, sha256 } from './tokens'
 import { checkEmailPage, confirmEmailPage, errorPage, expiredLinkPage, loginPage } from './views'
+import { toNodeRequest, createNodeResponse } from './node-http-bridge'
 import type { IssuerStore } from './store'
 import type { IssuerConfig } from './config'
 
@@ -24,134 +25,157 @@ function googleClient(config: IssuerConfig) {
   return p
 }
 
+async function formBody(request: Request) {
+  const text = await request.text()
+  return new URLSearchParams(text)
+}
+
+function html(content: string, status = 200) {
+  return new Response(content, { status, headers: { 'content-type': 'text/html; charset=utf-8' } })
+}
+
 export function registerInteractions(
-  app: express.Express,
+  app: any,
   provider: Provider,
   db: SQL,
   store: IssuerStore,
   sendMail: (to: string, subject: string, text: string, link: string) => Promise<void>,
   config: IssuerConfig,
 ) {
-  app.get('/interaction/:uid', async (req, res, next) => {
-    try {
-      const token = String(req.query.token ?? '')
-      if (token) {
-        const pending = await store.peekMagicLink(sha256(token))
-        if (pending && pending.interactionUid === req.params.uid) return res.type('html').send(confirmEmailPage(token, req.params.uid))
-        return res.status(400).type('html').send(expiredLinkPage())
-      }
-      const { uid, prompt, params } = await provider.interactionDetails(req, res)
-      if (prompt.name === 'login') {
-        const googleEnabled = Boolean(config.googleClientId && config.googleClientSecret)
-        return res.type('html').send(loginPage(uid, config.brandName, googleEnabled))
-      }
-      const grantId = (await provider.interactionDetails(req, res)).grantId
-      let grant
-      if (grantId) {
-        grant = await provider.Grant.find(grantId)
-      }
-      if (!grant) {
-        grant = new (provider.Grant as any)({ accountId: (await provider.interactionDetails(req, res)).session?.accountId, clientId: params.client_id as string })
-      }
-      if ((prompt.details as any).missingOIDCScope) grant.addOIDCScope((prompt.details as any).missingOIDCScope.join(' '))
-      if ((prompt.details as any).missingOIDCClaims) grant.addOIDCClaims((prompt.details as any).missingOIDCClaims)
-      await grant.save()
-      await provider.interactionFinished(req, res, { consent: { grantId: (grant as any).jti } }, { mergeWithLastSubmission: true })
-    } catch (err) { next(err) }
-  })
+  app.get('/interaction/:uid', async ({ params, query, request }: any) => {
+    const token = String((query as any).token ?? '')
+    if (token) {
+      const pending = await store.peekMagicLink(sha256(token))
+      if (pending && pending.interactionUid === params.uid) return html(confirmEmailPage(token, params.uid))
+      return html(expiredLinkPage(), 400)
+    }
 
-  app.post('/interaction/:uid/email', async (req, res, next) => {
-    try {
-      const { uid } = await provider.interactionDetails(req, res)
-      const email = String(req.body?.email ?? '').trim().toLowerCase()
+    const req = await toNodeRequest(request)
+    const { res, done } = createNodeResponse()
+    const details = await provider.interactionDetails(req, res).catch(() => null)
+    if (!details) return html(errorPage('Sign-in session expired', 'Start sign-in again from your app.'), 400)
+    const { uid, prompt, params: oidcParams } = details
+
+    if (prompt.name === 'login') {
       const googleEnabled = Boolean(config.googleClientId && config.googleClientSecret)
-      if (!email || !email.includes('@')) return res.status(400).type('html').send(loginPage(uid, config.brandName, googleEnabled, 'Enter a valid email address.', email))
-      const token = randomToken(32)
-      const expiresAt = new Date(Date.now() + 15 * 60 * 1000)
-      await store.createMagicLink(email, sha256(token), uid, expiresAt)
-      const verifyUrl = new URL(`/interaction/${encodeURIComponent(uid)}`, config.issuer)
-      verifyUrl.searchParams.set('token', token)
-      await sendMail(email, `Sign in to ${config.brandName}`, `Sign in: ${verifyUrl.href}`, verifyUrl.href)
-      return res.type('html').send(checkEmailPage(email))
-    } catch (err) { next(err) }
+      return html(loginPage(uid, config.brandName, googleEnabled))
+    }
+
+    const grantId = details.grantId
+    let grant
+    if (grantId) grant = await provider.Grant.find(grantId)
+    if (!grant) {
+      grant = new (provider.Grant as any)({ accountId: details.session?.accountId, clientId: oidcParams.client_id as string })
+    }
+    if ((prompt.details as any).missingOIDCScope) grant.addOIDCScope((prompt.details as any).missingOIDCScope.join(' '))
+    if ((prompt.details as any).missingOIDCClaims) grant.addOIDCClaims((prompt.details as any).missingOIDCClaims)
+    await grant.save()
+    await provider.interactionFinished(req, res, { consent: { grantId: (grant as any).jti } }, { mergeWithLastSubmission: true })
+    return done
   })
 
-  app.post('/interaction/:uid/email/confirm', async (req, res, next) => {
-    try {
-      const { uid } = await provider.interactionDetails(req, res)
-      const token = String(req.body?.token ?? '')
-      if (!token) return res.status(400).type('html').send(expiredLinkPage())
-      const consumed = await store.consumeMagicLink(sha256(token))
-      if (!consumed || consumed.interactionUid !== uid) return res.status(400).type('html').send(expiredLinkPage())
-      const user = await store.ensureVerified(consumed.email)
-      try {
-        await provider.interactionFinished(req, res, { login: { accountId: user.id } }, { mergeWithLastSubmission: false })
-      } catch (err) {
-        console.error('email interactionFinished failed', err)
-        return res.status(400).type('html').send(errorPage('Sign-in could not be completed', 'Open the sign-in link in the same browser where you started sign-in, then try again.'))
-      }
-    } catch (err) { next(err) }
+  app.post('/interaction/:uid/email', async ({ params, request }: any) => {
+    const req = await toNodeRequest(request)
+    const { res, done } = createNodeResponse()
+    const details = await provider.interactionDetails(req, res).catch(() => null)
+    if (!details) return html(errorPage('Sign-in session expired', 'Start sign-in again from your app.'), 400)
+    const { uid } = details
+    const form = await formBody(request)
+    const email = String(form.get('email') ?? '').trim().toLowerCase()
+    const googleEnabled = Boolean(config.googleClientId && config.googleClientSecret)
+    if (!email || !email.includes('@')) return html(loginPage(uid, config.brandName, googleEnabled, 'Enter a valid email address.', email), 400)
+
+    const token = randomToken(32)
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000)
+    await store.createMagicLink(email, sha256(token), uid, expiresAt)
+    const verifyUrl = new URL(`/interaction/${encodeURIComponent(uid)}`, config.issuer)
+    verifyUrl.searchParams.set('token', token)
+    await sendMail(email, `Sign in to ${config.brandName}`, `Sign in: ${verifyUrl.href}`, verifyUrl.href)
+    return html(checkEmailPage(email))
   })
 
-  app.get('/interaction/:uid/google', async (req, res, next) => {
+  app.post('/interaction/:uid/email/confirm', async ({ params, request }: any) => {
+    const req = await toNodeRequest(request)
+    const { res, done } = createNodeResponse()
+    const details = await provider.interactionDetails(req, res).catch(() => null)
+    if (!details) return html(errorPage('Sign-in session expired', 'Start sign-in again from your app.'), 400)
+    const { uid } = details
+    const form = await formBody(request)
+    const token = String(form.get('token') ?? '')
+    if (!token) return html(expiredLinkPage(), 400)
+    const consumed = await store.consumeMagicLink(sha256(token))
+    if (!consumed || consumed.interactionUid !== uid) return html(expiredLinkPage(), 400)
+    const user = await store.ensureVerified(consumed.email)
     try {
-      const { uid } = await provider.interactionDetails(req, res)
-      if (!config.googleClientId || !config.googleClientSecret) return res.status(503).type('html').send(errorPage('Google sign-in unavailable', 'Google sign-in is not configured for this issuer.'))
+      await provider.interactionFinished(req, res, { login: { accountId: user.id } }, { mergeWithLastSubmission: false })
+      return done
+    } catch (err) {
+      console.error('email interactionFinished failed', err)
+      return html(errorPage('Sign-in could not be completed', 'Open the sign-in link in the same browser where you started sign-in, then try again.'), 400)
+    }
+  })
+
+  app.get('/interaction/:uid/google', async ({ params, request }: any) => {
+    const req = await toNodeRequest(request)
+    const { res } = createNodeResponse()
+    const details = await provider.interactionDetails(req, res).catch(() => null)
+    if (!details) return html(errorPage('Sign-in session expired', 'Start sign-in again from your app.'), 400)
+    const { uid } = details
+    if (!config.googleClientId || !config.googleClientSecret) return html(errorPage('Google sign-in unavailable', 'Google sign-in is not configured for this issuer.'), 503)
+    const client = await googleClient(config)
+    const state = randomState()
+    const nonce = randomNonce()
+    const verifier = randomPKCECodeVerifier()
+    const codeChallenge = await calculatePKCECodeChallenge(verifier)
+    await db`INSERT INTO issuer.google_pending (state, interaction_uid, verifier, nonce, expires_at) VALUES (${state}, ${uid}, ${verifier}, ${nonce}, ${new Date(Date.now() + 10 * 60 * 1000)})`
+    const url = buildAuthorizationUrl(client, {
+      redirect_uri: config.googleRedirectUri,
+      scope: 'openid email profile',
+      state, nonce, code_challenge: codeChallenge, code_challenge_method: 'S256',
+    })
+    return Response.redirect(url.href, 302)
+  })
+
+  app.get('/interaction/google/callback', async ({ query, request }: any) => {
+    const state = String((query as any).state ?? '')
+    const code = String((query as any).code ?? '')
+    if (!state || !code) return html(errorPage('Google sign-in failed', 'Missing Google response. Start again from your app.'), 400)
+    const [pending] = await db<{ interaction_uid: string; verifier: string; nonce: string }[]>`
+      DELETE FROM issuer.google_pending WHERE state = ${state} AND expires_at > now()
+      RETURNING interaction_uid, verifier, nonce`
+    if (!pending) return html(errorPage('Google sign-in failed', 'Sign-in attempt expired. Start again from your app.'), 400)
+
+    let claims: any
+    try {
       const client = await googleClient(config)
-      const state = randomState()
-      const nonce = randomNonce()
-      const verifier = randomPKCECodeVerifier()
-      const codeChallenge = await calculatePKCECodeChallenge(verifier)
-      await db`INSERT INTO issuer.google_pending (state, interaction_uid, verifier, nonce, expires_at) VALUES (${state}, ${uid}, ${verifier}, ${nonce}, ${new Date(Date.now() + 10 * 60 * 1000)})`
-      const url = buildAuthorizationUrl(client, {
-        redirect_uri: config.googleRedirectUri,
-        scope: 'openid email profile',
-        state, nonce, code_challenge: codeChallenge, code_challenge_method: 'S256',
-      })
-      return res.redirect(url.href)
-    } catch (err) { next(err) }
-  })
+      const tokens = await authorizationCodeGrant(client, new URL(request.url), {
+        pkceCodeVerifier: pending.verifier, expectedState: state, expectedNonce: pending.nonce,
+        idTokenExpected: true,
+      }, { redirect_uri: config.googleRedirectUri })
+      claims = tokens.claims() as any
+    } catch {
+      return html(errorPage('Google sign-in failed', 'Google response could not be verified.'), 400)
+    }
+    if (claims.email_verified !== true || typeof claims.email !== 'string' || typeof claims.sub !== 'string') {
+      return html(errorPage('Google sign-in failed', 'Google account email must be verified.'), 400)
+    }
+    const email = claims.email.toLowerCase()
+    const byGoogle = await store.findGoogleLink(claims.sub)
+    let user
+    if (byGoogle) user = await store.findUserById(byGoogle.userId)
+    if (!user) {
+      user = await store.ensureVerified(email)
+      await store.linkGoogle(user.id, claims.sub, email)
+    }
 
-  app.get('/interaction/google/callback', async (req, res, next) => {
+    const req = await toNodeRequest(request)
+    const { res, done } = createNodeResponse()
     try {
-      const state = String(req.query.state ?? '')
-      const code = String(req.query.code ?? '')
-      if (!state || !code) return res.status(400).type('html').send(errorPage('Google sign-in failed', 'Missing Google response. Start again from your app.'))
-      const [pending] = await db<{ interaction_uid: string; verifier: string; nonce: string }[]>`
-        DELETE FROM issuer.google_pending WHERE state = ${state} AND expires_at > now()
-        RETURNING interaction_uid, verifier, nonce`
-      if (!pending) return res.status(400).type('html').send(errorPage('Google sign-in failed', 'Sign-in attempt expired. Start again from your app.'))
-
-      let claims: any
-      try {
-        const client = await googleClient(config)
-        const tokens = await authorizationCodeGrant(client, new URL(req.url!, config.issuer), {
-          pkceCodeVerifier: pending.verifier, expectedState: state, expectedNonce: pending.nonce,
-          idTokenExpected: true,
-        }, { redirect_uri: config.googleRedirectUri })
-        claims = tokens.claims() as any
-      } catch {
-        return res.status(400).type('html').send(errorPage('Google sign-in failed', 'Google response could not be verified.'))
-      }
-      if (claims.email_verified !== true || typeof claims.email !== 'string' || typeof claims.sub !== 'string') {
-        return res.status(400).type('html').send(errorPage('Google sign-in failed', 'Google account email must be verified.'))
-      }
-      const email = claims.email.toLowerCase()
-      const byGoogle = await store.findGoogleLink(claims.sub)
-      let user
-      if (byGoogle) {
-        user = await store.findUserById(byGoogle.userId)
-      }
-      if (!user) {
-        user = await store.ensureVerified(email)
-        await store.linkGoogle(user.id, claims.sub, email)
-      }
-      try {
-        await provider.interactionFinished(req, res, { login: { accountId: user!.id } }, { mergeWithLastSubmission: false })
-      } catch (err) {
-        console.error('google interactionFinished failed', err)
-        return res.status(400).type('html').send(errorPage('Sign-in could not be completed', 'Open sign-in in the same browser where you started, then try again.'))
-      }
-    } catch (err) { next(err) }
+      await provider.interactionFinished(req, res, { login: { accountId: user!.id } }, { mergeWithLastSubmission: false })
+      return done
+    } catch (err) {
+      console.error('google interactionFinished failed', err)
+      return html(errorPage('Sign-in could not be completed', 'Open sign-in in the same browser where you started, then try again.'), 400)
+    }
   })
 }
