@@ -148,12 +148,17 @@ export function registerInteractions(
     let claims: any
     try {
       const client = await googleClient(config)
-      const tokens = await authorizationCodeGrant(client, new URL(request.url), {
+      const currentUrl = new URL(request.url)
+      const issuerUrl = new URL(config.issuer)
+      currentUrl.protocol = issuerUrl.protocol
+      currentUrl.host = issuerUrl.host
+      const tokens = await authorizationCodeGrant(client, currentUrl, {
         pkceCodeVerifier: pending.verifier, expectedState: state, expectedNonce: pending.nonce,
         idTokenExpected: true,
       }, { redirect_uri: config.googleRedirectUri })
       claims = tokens.claims() as any
-    } catch {
+    } catch (error) {
+      console.error('Google callback verification failed', error)
       return html(errorPage('Google sign-in failed', 'Google response could not be verified.'), 400)
     }
     if (claims.email_verified !== true || typeof claims.email !== 'string' || typeof claims.sub !== 'string') {
