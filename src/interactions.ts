@@ -1,4 +1,4 @@
-import type { SQL } from 'bun'
+import type { Sql } from 'postgres'
 import type { Elysia } from 'elysia'
 import {
   allowInsecureRequests, authorizationCodeGrant, buildAuthorizationUrl, calculatePKCECodeChallenge,
@@ -37,7 +37,7 @@ function html(content: string, status = 200) {
 export function registerInteractions(
   app: any,
   provider: Provider,
-  db: SQL,
+  db: Sql,
   store: IssuerStore,
   sendMail: (to: string, subject: string, text: string, link: string) => Promise<void>,
   config: IssuerConfig,

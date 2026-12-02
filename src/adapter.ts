@@ -1,6 +1,6 @@
-import type { SQL } from 'bun'
+import type { Sql } from 'postgres'
 
-export function PgAdapter(db: SQL) {
+export function PgAdapter(db: Sql) {
   return class PostgresAdapter {
     name: string
     constructor(name: string) { this.name = name }

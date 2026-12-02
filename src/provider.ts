@@ -1,10 +1,10 @@
 import Provider, { type Configuration } from 'oidc-provider'
-import type { SQL } from 'bun'
+import type { Sql } from 'postgres'
 import { PgAdapter } from './adapter'
 import type { IssuerConfig } from './config'
 import type { IssuerStore } from './store'
 
-export function createProvider(db: SQL, store: IssuerStore, config: IssuerConfig, jwks: { keys: any[] }) {
+export function createProvider(db: Sql, store: IssuerStore, config: IssuerConfig, jwks: { keys: any[] }) {
   const configuration: Configuration = {
     clients: config.clients,
     adapter: PgAdapter(db),

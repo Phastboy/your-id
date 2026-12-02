@@ -1,4 +1,5 @@
 import { Elysia } from 'elysia'
+import { node } from '@elysiajs/node'
 import { generateKeyPair, exportJWK } from 'jose'
 import { createDb } from './db'
 import { migrate } from './migrations'
@@ -34,7 +35,7 @@ export async function createIssuerApp(config: IssuerConfig) {
   const provider = createProvider(db, store, config, jwks)
   const callback = provider.callback()
 
-  const app = new Elysia()
+  const app = new Elysia({ adapter: node() })
     .get('/health', () => ({ ok: true, issuer: config.issuer }))
 
   registerInteractions(app, provider, db, store, sendMail, config)
@@ -61,7 +62,8 @@ export async function createIssuerApp(config: IssuerConfig) {
 export async function startIssuer(config: IssuerConfig) {
   const { app } = await createIssuerApp(config)
   const host = process.env.HOST ?? '0.0.0.0'
-  app.listen({ port: config.port, hostname: host })
-  console.log(`your-id listening on ${host}:${config.port} (${config.issuer})`)
+  app.listen({ port: config.port, hostname: host }, () => {
+    console.log(`your-id listening on ${host}:${config.port} (${config.issuer})`)
+  })
   return app
 }

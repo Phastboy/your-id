@@ -1,5 +1,8 @@
-import { SQL } from 'bun'
+import postgres from 'postgres'
 
 export function createDb(url: string) {
-  return new SQL(url)
+  return postgres(url, { max: 10 })
 }
+
+export type Db = ReturnType<typeof createDb>
+

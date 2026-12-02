@@ -1,8 +1,8 @@
-import type { SQL } from 'bun'
+import type { Sql } from 'postgres'
 
 export type IssuerUser = { id: string; email: string; emailVerifiedAt: Date | null }
 
-export function createStore(db: SQL) {
+export function createStore(db: Sql) {
   return {
     async findUserById(id: string): Promise<IssuerUser | null> {
       const [row] = await db<IssuerUser[]>`SELECT id, email, email_verified_at as "emailVerifiedAt" FROM issuer.users WHERE id = ${id}`

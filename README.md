@@ -23,6 +23,10 @@ This repo is an extracted, production-shaped starting point from the local sandb
 - Account linking proof-of-control policy (never auto-link by email alone)
 - Safe `return_to` handling on app start routes
 
+## Runtime
+
+Runs on **Node.js LTS** with **Elysia + `@elysiajs/node`**. `oidc-provider` is Node-LTS supported; do not run this service on Bun in production.
+
 ## Quick start (local dev)
 
 1. Install deps:

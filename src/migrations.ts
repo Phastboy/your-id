@@ -1,8 +1,9 @@
 import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import type { SQL } from 'bun'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { Sql } from 'postgres'
 
-export async function migrate(db: SQL) {
-  const sql = await readFile(join(import.meta.dir, 'migrate.sql'), 'utf8')
+export async function migrate(db: Sql) {
+  const sql = await readFile(join(dirname(fileURLToPath(import.meta.url)), 'migrate.sql'), 'utf8')
   await db.unsafe(sql)
 }
