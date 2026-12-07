@@ -10,6 +10,7 @@ import { checkEmailPage, confirmEmailPage, errorPage, expiredLinkPage, loginPage
 import { toNodeRequest, createNodeResponse } from './node-http-bridge'
 import type { IssuerStore } from './store'
 import type { IssuerConfig } from './config'
+import { clientForInteraction, createRecoveryContext, readRecoveryContext, signInView } from './sign-in-context'
 
 const googleClients = new Map<string, Promise<any>>()
 function googleClient(config: IssuerConfig) {
@@ -31,7 +32,9 @@ async function formBody(request: Request) {
 }
 
 function html(content: string, status = 200) {
-  return new Response(content, { status, headers: { 'content-type': 'text/html; charset=utf-8' } })
+  return new Response(content, { status, headers: {
+    'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer',
+  } })
 }
 
 export function registerInteractions(
@@ -42,23 +45,29 @@ export function registerInteractions(
   sendMail: (to: string, subject: string, text: string, link: string) => Promise<void>,
   config: IssuerConfig,
 ) {
+  const defaultView = signInView(config)
+  const recoveryView = (uid: string, context: string) => signInView(config, readRecoveryContext(config, uid, context))
+  const forParams = (params: Record<string, unknown>) => signInView(config, clientForInteraction(config, params))
+
   app.get('/interaction/:uid', async ({ params, query, request }: any) => {
     const token = String((query as any).token ?? '')
     if (token) {
+      const context = String(query.context ?? '')
+      const view = recoveryView(params.uid, context)
       const pending = await store.peekMagicLink(sha256(token))
-      if (pending && pending.interactionUid === params.uid) return html(confirmEmailPage(token, params.uid))
-      return html(expiredLinkPage(), 400)
+      if (pending && pending.interactionUid === params.uid) return html(confirmEmailPage(token, params.uid, view, context))
+      return html(expiredLinkPage(view), 400)
     }
 
     const req = await toNodeRequest(request)
     const { res, done } = createNodeResponse()
     const details = await provider.interactionDetails(req, res).catch(() => null)
-    if (!details) return html(errorPage('Sign-in session expired', 'Start sign-in again from your app.'), 400)
+    if (!details) return html(errorPage('Sign-in session expired', 'Start sign-in again from your app.', defaultView), 400)
     const { uid, prompt, params: oidcParams } = details
 
     if (prompt.name === 'login') {
       const googleEnabled = Boolean(config.googleClientId && config.googleClientSecret)
-      return html(loginPage(uid, config.brandName, googleEnabled))
+      return html(loginPage(uid, forParams(oidcParams), googleEnabled))
     }
 
     const grantId = details.grantId
@@ -75,53 +84,58 @@ export function registerInteractions(
   })
 
   app.post('/interaction/:uid/email', async ({ params, request }: any) => {
-    const req = await toNodeRequest(request)
+    const req = await toNodeRequest(request.clone())
     const { res, done } = createNodeResponse()
     const details = await provider.interactionDetails(req, res).catch(() => null)
-    if (!details) return html(errorPage('Sign-in session expired', 'Start sign-in again from your app.'), 400)
+    if (!details) return html(errorPage('Sign-in session expired', 'Start sign-in again from your app.', defaultView), 400)
     const { uid } = details
+    const client = clientForInteraction(config, details.params)
+    const view = signInView(config, client)
     const form = await formBody(request)
     const email = String(form.get('email') ?? '').trim().toLowerCase()
     const googleEnabled = Boolean(config.googleClientId && config.googleClientSecret)
-    if (!email || !email.includes('@')) return html(loginPage(uid, config.brandName, googleEnabled, 'Enter a valid email address.', email), 400)
+    if (!email || !email.includes('@')) return html(loginPage(uid, view, googleEnabled, 'Enter a valid email address.', email), 400)
 
     const token = randomToken(32)
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000)
     await store.createMagicLink(email, sha256(token), uid, expiresAt)
     const verifyUrl = new URL(`/interaction/${encodeURIComponent(uid)}`, config.issuer)
     verifyUrl.searchParams.set('token', token)
+    const recovery = createRecoveryContext(config, uid, client)
+    if (recovery) verifyUrl.searchParams.set('context', recovery)
     await sendMail(email, `Sign in to ${config.brandName}`, `Sign in: ${verifyUrl.href}`, verifyUrl.href)
-    return html(checkEmailPage(email))
-  })
+    return html(checkEmailPage(email, view))
+  }, { parse: 'none' })
 
   app.post('/interaction/:uid/email/confirm', async ({ params, request }: any) => {
-    const req = await toNodeRequest(request)
+    const req = await toNodeRequest(request.clone())
     const { res, done } = createNodeResponse()
     const details = await provider.interactionDetails(req, res).catch(() => null)
-    if (!details) return html(errorPage('Sign-in session expired', 'Start sign-in again from your app.'), 400)
-    const { uid } = details
     const form = await formBody(request)
+    const view = details ? forParams(details.params) : recoveryView(params.uid, String(form.get('context') ?? ''))
+    if (!details) return html(errorPage('Sign-in session expired', 'Start sign-in again from your app.', view), 400)
+    const { uid } = details
     const token = String(form.get('token') ?? '')
-    if (!token) return html(expiredLinkPage(), 400)
+    if (!token) return html(expiredLinkPage(view), 400)
     const consumed = await store.consumeMagicLink(sha256(token))
-    if (!consumed || consumed.interactionUid !== uid) return html(expiredLinkPage(), 400)
+    if (!consumed || consumed.interactionUid !== uid) return html(expiredLinkPage(view), 400)
     const user = await store.ensureVerified(consumed.email)
     try {
       await provider.interactionFinished(req, res, { login: { accountId: user.id } }, { mergeWithLastSubmission: false })
       return done
     } catch (err) {
       console.error('email interactionFinished failed', err)
-      return html(errorPage('Sign-in could not be completed', 'Open the sign-in link in the same browser where you started sign-in, then try again.'), 400)
+      return html(errorPage('Sign-in could not be completed', 'Open the sign-in link in the same browser where you started sign-in, then try again.', view), 400)
     }
-  })
+  }, { parse: 'none' })
 
   app.get('/interaction/:uid/google', async ({ params, request }: any) => {
     const req = await toNodeRequest(request)
     const { res } = createNodeResponse()
     const details = await provider.interactionDetails(req, res).catch(() => null)
-    if (!details) return html(errorPage('Sign-in session expired', 'Start sign-in again from your app.'), 400)
+    if (!details) return html(errorPage('Sign-in session expired', 'Start sign-in again from your app.', defaultView), 400)
     const { uid } = details
-    if (!config.googleClientId || !config.googleClientSecret) return html(errorPage('Google sign-in unavailable', 'Google sign-in is not configured for this issuer.'), 503)
+    if (!config.googleClientId || !config.googleClientSecret) return html(errorPage('Google sign-in unavailable', 'Google sign-in is unavailable. Use an email link instead.', forParams(details.params)), 503)
     const client = await googleClient(config)
     const state = randomState()
     const nonce = randomNonce()
@@ -139,11 +153,11 @@ export function registerInteractions(
   app.get('/interaction/google/callback', async ({ query, request }: any) => {
     const state = String((query as any).state ?? '')
     const code = String((query as any).code ?? '')
-    if (!state || !code) return html(errorPage('Google sign-in failed', 'Missing Google response. Start again from your app.'), 400)
+    if (!state || !code) return html(errorPage('Google sign-in failed', 'Missing Google response. Start again from your app.', defaultView), 400)
     const [pending] = await db<{ interaction_uid: string; verifier: string; nonce: string }[]>`
       DELETE FROM issuer.google_pending WHERE state = ${state} AND expires_at > now()
       RETURNING interaction_uid, verifier, nonce`
-    if (!pending) return html(errorPage('Google sign-in failed', 'Sign-in attempt expired. Start again from your app.'), 400)
+    if (!pending) return html(errorPage('Google sign-in failed', 'Sign-in attempt expired. Start again from your app.', defaultView), 400)
 
     let claims: any
     try {
@@ -159,10 +173,10 @@ export function registerInteractions(
       claims = tokens.claims() as any
     } catch (error) {
       console.error('Google callback verification failed', error)
-      return html(errorPage('Google sign-in failed', 'Google response could not be verified.'), 400)
+      return html(errorPage('Google sign-in failed', 'Google response could not be verified.', defaultView), 400)
     }
     if (claims.email_verified !== true || typeof claims.email !== 'string' || typeof claims.sub !== 'string') {
-      return html(errorPage('Google sign-in failed', 'Google account email must be verified.'), 400)
+      return html(errorPage('Google sign-in failed', 'Google account email must be verified.', defaultView), 400)
     }
     const email = claims.email.toLowerCase()
     const byGoogle = await store.findGoogleLink(claims.sub)
@@ -180,7 +194,7 @@ export function registerInteractions(
       return done
     } catch (err) {
       console.error('google interactionFinished failed', err)
-      return html(errorPage('Sign-in could not be completed', 'Open sign-in in the same browser where you started, then try again.'), 400)
+      return html(errorPage('Sign-in could not be completed', 'Open sign-in in the same browser where you started, then try again.', defaultView), 400)
     }
   })
 }

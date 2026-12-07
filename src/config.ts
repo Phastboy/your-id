@@ -1,6 +1,7 @@
 export type OidcClientConfig = {
   client_id: string
   client_secret: string
+  client_name?: string
   redirect_uris: string[]
   post_logout_redirect_uris?: string[]
   grant_types?: string[]
@@ -48,6 +49,7 @@ function parseClients(raw: string | undefined): OidcClientConfig[] {
     return {
       client_id,
       client_secret,
+      client_name: typeof obj.client_name === 'string' ? obj.client_name.trim() || undefined : undefined,
       redirect_uris,
       post_logout_redirect_uris: Array.isArray(obj.post_logout_redirect_uris) ? obj.post_logout_redirect_uris.map(String) : undefined,
       grant_types: Array.isArray(obj.grant_types) ? obj.grant_types.map(String) : ['authorization_code'],

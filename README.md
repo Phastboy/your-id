@@ -38,6 +38,11 @@ bun install
 2. Create a PostgreSQL database and set env vars (see `.env.example`).
 
 3. Configure at least one OIDC client in `OIDC_CLIENTS_JSON`.
+   Set the optional `client_name` to show a custom app name on the sign-in handoff.
+   Haven, Politane, and Pomoe use their known names by default. Recovery links
+   use the origin of the registered callback. They restart sign-in for Haven
+   and Politane, open the account page for Pomoe, and open the home page for
+   other named clients.
 
 4. Run migrations and start:
 
