@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import { Elysia } from 'elysia'
 import { node } from '@elysiajs/node'
 import { generateKeyPair, exportJWK } from 'jose'
@@ -37,6 +38,17 @@ export async function createIssuerApp(config: IssuerConfig) {
 
   const app = new Elysia({ adapter: node() })
     .get('/health', () => ({ ok: true, issuer: config.issuer }))
+    .get('/assets/:file', async ({ params }) => {
+      const { file } = params
+      if (file !== 'auth.css' && file !== 'dm-sans-latin.woff2' && file !== 'dm-sans-latin-ext.woff2')
+        return new Response(null, { status: 404 })
+      const bytes = await readFile(new URL('./assets/' + file, import.meta.url))
+      return new Response(bytes, { headers: {
+        'content-type': file === 'auth.css' ? 'text/css; charset=utf-8' : 'font/woff2',
+        'cache-control': 'public, max-age=300',
+        'x-content-type-options': 'nosniff',
+      } })
+    })
 
   registerInteractions(app, provider, db, store, sendMail, config)
 
