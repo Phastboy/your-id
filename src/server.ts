@@ -9,6 +9,7 @@ import { createMailer } from './email'
 import { createProvider } from './provider'
 import { registerInteractions } from './interactions'
 import { toNodeRequest, createNodeResponse } from './node-http-bridge'
+import { createAppRegistry } from './app-metadata'
 import type { IssuerConfig } from './config'
 
 async function loadJwks(config: IssuerConfig) {
@@ -33,7 +34,12 @@ export async function createIssuerApp(config: IssuerConfig) {
   const store = createStore(db)
   const sendMail = createMailer(config)
   const jwks = await loadJwks(config)
-  const provider = createProvider(db, store, config, jwks)
+  const registry = createAppRegistry(config)
+  await Promise.all(config.enrollments.filter(e => !e.disabled).map(async (e) => {
+    try { await registry.getRequired(e.client_id) }
+    catch (err) { console.warn(`[your-id] app metadata not ready for ${e.client_id}:`, err instanceof Error ? err.message : err) }
+  }))
+  const provider = createProvider(db, store, config, jwks, registry)
   const callback = provider.callback()
 
   const app = new Elysia({ adapter: node() })
@@ -50,7 +56,7 @@ export async function createIssuerApp(config: IssuerConfig) {
       } })
     })
 
-  registerInteractions(app, provider, db, store, sendMail, config)
+  registerInteractions(app, provider, db, store, sendMail, config, registry)
 
   app.all('*', async ({ request }) => {
     const req = await toNodeRequest(request)

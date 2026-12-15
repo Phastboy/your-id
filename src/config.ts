@@ -1,12 +1,21 @@
+export type OidcClientEnrollment = {
+  client_id: string
+  client_secret: string
+  metadata_url: string
+  disabled?: boolean
+}
+
 export type OidcClientConfig = {
   client_id: string
   client_secret: string
-  client_name?: string
+  client_name: string
+  origin: string
   redirect_uris: string[]
-  post_logout_redirect_uris?: string[]
-  grant_types?: string[]
-  response_types?: string[]
-  token_endpoint_auth_method?: 'client_secret_basic' | 'client_secret_post' | 'none'
+  post_logout_redirect_uris: string[]
+  restart_url: string
+  grant_types: string[]
+  response_types: string[]
+  token_endpoint_auth_method: 'client_secret_basic' | 'client_secret_post' | 'none'
 }
 
 export type IssuerConfig = {
@@ -24,39 +33,52 @@ export type IssuerConfig = {
   smtpFrom?: string
   cookieKeys: string[]
   jwksJson?: string
-  clients: OidcClientConfig[]
+  enrollments: OidcClientEnrollment[]
+  metadataTimeoutMs: number
+  metadataRefreshMs: number
+  metadataMaxStaleMs: number
   isProduction: boolean
 }
 
-function parseClients(raw: string | undefined): OidcClientConfig[] {
-  if (!raw?.trim()) return []
+function parseEnrollments(raw: string | undefined, isProduction: boolean): OidcClientEnrollment[] {
+  if (raw === undefined || !raw.trim()) return []
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
   } catch {
-    throw new Error('OIDC_CLIENTS_JSON must be valid JSON')
+    throw new Error('OIDC_CLIENT_ENROLLMENTS_JSON must be valid JSON')
   }
-  if (!Array.isArray(parsed)) throw new Error('OIDC_CLIENTS_JSON must be a JSON array')
+  if (!Array.isArray(parsed)) throw new Error('OIDC_CLIENT_ENROLLMENTS_JSON must be a JSON array')
+  const seen = new Set<string>()
   return parsed.map((c, i) => {
-    if (!c || typeof c !== 'object') throw new Error(`OIDC_CLIENTS_JSON[${i}] must be an object`)
+    if (!c || typeof c !== 'object' || Array.isArray(c)) throw new Error(`OIDC_CLIENT_ENROLLMENTS_JSON[${i}] must be an object`)
     const obj = c as Record<string, unknown>
-    const client_id = String(obj.client_id ?? '')
-    const client_secret = String(obj.client_secret ?? '')
-    const redirect_uris = Array.isArray(obj.redirect_uris) ? obj.redirect_uris.map(String) : []
-    if (!client_id) throw new Error(`OIDC_CLIENTS_JSON[${i}].client_id is required`)
-    if (!client_secret) throw new Error(`OIDC_CLIENTS_JSON[${i}].client_secret is required`)
-    if (redirect_uris.length === 0) throw new Error(`OIDC_CLIENTS_JSON[${i}].redirect_uris is required`)
-    return {
-      client_id,
-      client_secret,
-      client_name: typeof obj.client_name === 'string' ? obj.client_name.trim() || undefined : undefined,
-      redirect_uris,
-      post_logout_redirect_uris: Array.isArray(obj.post_logout_redirect_uris) ? obj.post_logout_redirect_uris.map(String) : undefined,
-      grant_types: Array.isArray(obj.grant_types) ? obj.grant_types.map(String) : ['authorization_code'],
-      response_types: Array.isArray(obj.response_types) ? obj.response_types.map(String) : ['code'],
-      token_endpoint_auth_method: (obj.token_endpoint_auth_method as OidcClientConfig['token_endpoint_auth_method']) ?? 'client_secret_basic',
+    const allowed = new Set(['client_id', 'client_secret', 'metadata_url', 'disabled'])
+    for (const key of Object.keys(obj)) if (!allowed.has(key)) throw new Error(`OIDC_CLIENT_ENROLLMENTS_JSON[${i}].${key} is not supported`)
+    const client_id = typeof obj.client_id === 'string' ? obj.client_id.trim() : ''
+    const client_secret = typeof obj.client_secret === 'string' ? obj.client_secret : ''
+    const metadata_url = typeof obj.metadata_url === 'string' ? obj.metadata_url.trim() : ''
+    if (!client_id) throw new Error(`OIDC_CLIENT_ENROLLMENTS_JSON[${i}].client_id is required`)
+    if (!client_secret) throw new Error(`OIDC_CLIENT_ENROLLMENTS_JSON[${i}].client_secret is required`)
+    if (!metadata_url) throw new Error(`OIDC_CLIENT_ENROLLMENTS_JSON[${i}].metadata_url is required`)
+    if (seen.has(client_id)) throw new Error(`OIDC_CLIENT_ENROLLMENTS_JSON[${i}].client_id duplicates ${client_id}`)
+    seen.add(client_id)
+    let url: URL
+    try { url = new URL(metadata_url) } catch { throw new Error(`OIDC_CLIENT_ENROLLMENTS_JSON[${i}].metadata_url must be an absolute URL`) }
+    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) {
+      throw new Error(`OIDC_CLIENT_ENROLLMENTS_JSON[${i}].metadata_url must use https`)
     }
+    if (isProduction && url.protocol !== 'https:') throw new Error(`OIDC_CLIENT_ENROLLMENTS_JSON[${i}].metadata_url must use https in production`)
+    if (obj.disabled !== undefined && typeof obj.disabled !== 'boolean') throw new Error(`OIDC_CLIENT_ENROLLMENTS_JSON[${i}].disabled must be a boolean`)
+    return { client_id, client_secret, metadata_url: url.href, disabled: obj.disabled === true }
   })
+}
+
+function readPositiveInt(name: string, raw: string | undefined, fallback: number) {
+  if (raw === undefined || raw.trim() === '') return fallback
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`${name} must be a positive integer`)
+  return n
 }
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): IssuerConfig {
@@ -73,8 +95,16 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const databaseUrl = env.DATABASE_URL ?? env.ISSUER_DATABASE_URL ?? ''
   if (!databaseUrl) throw new Error('DATABASE_URL is required')
 
-  const clients = parseClients(env.OIDC_CLIENTS_JSON)
-  if (isProduction && clients.length === 0) throw new Error('OIDC_CLIENTS_JSON is required in production')
+  if (env.OIDC_CLIENTS_JSON?.trim()) {
+    throw new Error('OIDC_CLIENTS_JSON is no longer supported. Configure OIDC_CLIENT_ENROLLMENTS_JSON with trusted app metadata URLs and keep client secrets in the secret store.')
+  }
+  const enrollments = parseEnrollments(env.OIDC_CLIENT_ENROLLMENTS_JSON, isProduction)
+  if (isProduction && enrollments.length === 0) throw new Error('OIDC_CLIENT_ENROLLMENTS_JSON is required in production')
+
+  const metadataTimeoutMs = readPositiveInt('OIDC_METADATA_TIMEOUT_MS', env.OIDC_METADATA_TIMEOUT_MS, 5000)
+  const metadataRefreshMs = readPositiveInt('OIDC_METADATA_REFRESH_MS', env.OIDC_METADATA_REFRESH_MS, 60_000)
+  const metadataMaxStaleMs = readPositiveInt('OIDC_METADATA_MAX_STALE_MS', env.OIDC_METADATA_MAX_STALE_MS, 300_000)
+  if (metadataMaxStaleMs < metadataRefreshMs) throw new Error('OIDC_METADATA_MAX_STALE_MS must be greater than or equal to OIDC_METADATA_REFRESH_MS')
 
   const jwksJson = env.ISSUER_JWKS_JSON?.trim() || undefined
   if (isProduction && !jwksJson) throw new Error('ISSUER_JWKS_JSON is required in production')
@@ -94,7 +124,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     smtpFrom: env.SMTP_FROM?.trim() || env.ISSUER_SMTP_FROM?.trim() || undefined,
     cookieKeys,
     jwksJson,
-    clients,
+    enrollments,
+    metadataTimeoutMs,
+    metadataRefreshMs,
+    metadataMaxStaleMs,
     isProduction,
   }
 }

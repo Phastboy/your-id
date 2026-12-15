@@ -17,32 +17,26 @@ Local-prepared artifacts only. No deployment performed.
 3. **Issuer URL**: set `ISSUER_URL` to public HTTPS staging origin; set `TRUST_PROXY=true` behind trusted proxy/LB.
 4. **Email**: configure `SMTP_URL` and `SMTP_FROM` for real email sign-in. `MAIL_FILE` is dev-only and blocked in production mode.
 5. **Google (optional)**: configure Google OAuth client with redirect `https://<auth-staging>/interaction/google/callback`, then set `GOOGLE_CLIENT_ID/SECRET/ISSUER/REDIRECT_URI`.
-6. **Clients**: set `OIDC_CLIENTS_JSON` with exact Haven/Politane staging redirect URIs and strong per-client secrets.
+6. **Client enrollments**: set `OIDC_CLIENT_ENROLLMENTS_JSON` with trusted app metadata URLs and strong per-client secrets. Each app must publish its own metadata record (name, origin, redirect/restart/post-logout URLs, grant/response types, token auth method) at the configured `metadata_url`.
 
-## Example OIDC clients
+## Example OIDC client enrollments
 
 ```json
 [
   {
     "client_id": "haven-staging",
-    "client_secret": "REPLACE_HAVEN_SECRET",
-    "redirect_uris": ["https://haven-staging.example.com/auth/oidc/callback"],
-    "post_logout_redirect_uris": ["https://haven-staging.example.com/"],
-    "grant_types": ["authorization_code"],
-    "response_types": ["code"],
-    "token_endpoint_auth_method": "client_secret_basic"
+    "metadata_url": "https://haven-staging.example.com/.well-known/your-id-client",
+    "client_secret": "REPLACE_HAVEN_SECRET"
   },
   {
     "client_id": "politane-staging",
-    "client_secret": "REPLACE_POLITANE_SECRET",
-    "redirect_uris": ["https://politane-staging.example.com/auth/oidc/callback"],
-    "post_logout_redirect_uris": ["https://politane-staging.example.com/"],
-    "grant_types": ["authorization_code"],
-    "response_types": ["code"],
-    "token_endpoint_auth_method": "client_secret_basic"
+    "metadata_url": "https://politane-staging.example.com/.well-known/your-id-client",
+    "client_secret": "REPLACE_POLITANE_SECRET"
   }
 ]
 ```
+
+The app-side metadata record is the source of truth for display name, restart URL, callback URLs, post-logout URLs, and grant/response declarations. Your ID refreshes metadata within the configured window (`OIDC_METADATA_REFRESH_MS`, default 60s) and fails explicitly after `OIDC_METADATA_MAX_STALE_MS` (default 5m) if refresh cannot recover.
 
 ## Deploy steps (operator)
 
