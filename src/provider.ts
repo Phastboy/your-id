@@ -3,11 +3,12 @@ import type { Sql } from 'postgres'
 import { PgAdapter } from './adapter'
 import type { IssuerConfig } from './config'
 import type { IssuerStore } from './store'
+import type { AppRegistry } from './app-metadata'
 
-export function createProvider(db: Sql, store: IssuerStore, config: IssuerConfig, jwks: { keys: any[] }) {
+export function createProvider(db: Sql, store: IssuerStore, config: IssuerConfig, jwks: { keys: any[] }, registry: AppRegistry) {
   const configuration: Configuration = {
-    clients: config.clients,
-    adapter: PgAdapter(db),
+    clients: [],
+    adapter: PgAdapter(db, (clientId) => registry.get(clientId)),
     jwks,
     conformIdTokenClaims: false,
     cookies: {

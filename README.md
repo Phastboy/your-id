@@ -37,12 +37,23 @@ bun install
 
 2. Create a PostgreSQL database and set env vars (see `.env.example`).
 
-3. Configure at least one OIDC client in `OIDC_CLIENTS_JSON`.
-   Set the optional `client_name` to show a custom app name on the sign-in handoff.
-   Haven, Politane, and Pomoe use their known names by default. Recovery links
-   use the origin of the registered callback. They restart sign-in for Haven
-   and Politane, open the account page for Pomoe, and open the home page for
-   other named clients.
+3. Configure at least one enrolled app in `OIDC_CLIENT_ENROLLMENTS_JSON`.
+
+   Each enrollment is a trusted binding to an app-owned metadata endpoint:
+
+   ```json
+   [
+     {
+       "client_id": "haven-staging",
+       "metadata_url": "https://haven.example/.well-known/your-id-client",
+       "client_secret": "..."
+     }
+   ]
+   ```
+
+   Your ID fetches metadata only from the configured `metadata_url` (no redirects),
+   validates it strictly, and uses it for sign-in and OIDC client configuration.
+   Client secrets stay in the secret store; metadata responses must not contain credentials.
 
 4. Run migrations and start:
 
@@ -63,7 +74,41 @@ Important production requirements:
 - Configure SMTP (`SMTP_URL`, `SMTP_FROM`); `MAIL_FILE` is dev-only.
 - Configure real Google OAuth credentials if Google sign-in is enabled.
 - Run behind TLS; set `TRUST_PROXY=true` only when behind a trusted proxy.
-- Register exact redirect URIs per client; use PKCE S256.
+- Enroll each app with an exact `metadata_url`; Your ID never follows metadata redirects.
+
+## App metadata contract
+
+Each enrolled app publishes a JSON document (versioned) at its trusted `metadata_url`.
+Required fields:
+
+```json
+{
+  "version": 1,
+  "client_id": "haven-staging",
+  "client_name": "Haven",
+  "origin": "https://haven.example",
+  "redirect_uris": ["https://haven.example/auth/oidc/callback"],
+  "post_logout_redirect_uris": [],
+  "restart_url": "https://haven.example/auth/oidc/start",
+  "grant_types": ["authorization_code"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "client_secret_basic"
+}
+```
+
+Validation rules:
+- schema is strict (unknown/missing/null/blank/malformed/unsupported values fail with an actionable error)
+- `client_id` must match the enrolled client id
+- `origin` must be a canonical origin; `redirect_uris`, `post_logout_redirect_uris`, and `restart_url` must be exact absolute URLs on that origin
+- `redirect_uris` must be non-empty; `post_logout_redirect_uris` may be empty (meaning no issuer logout redirect)
+- `grant_types` must include `authorization_code`; `response_types` must include `code`
+
+Refresh/cache behavior:
+- metadata is fetched with a bounded timeout (`OIDC_METADATA_TIMEOUT_MS`, default `5000`)
+- a valid record is fresh for `OIDC_METADATA_REFRESH_MS` (default `60000`)
+- on refresh failure, the last valid record remains usable until `OIDC_METADATA_MAX_STALE_MS` (default `300000`), then requests fail explicitly until refresh succeeds
+- valid updates are applied atomically (no partial record updates)
+- disabled enrollments (`"disabled": true`) stop working immediately
 
 ## Database
 

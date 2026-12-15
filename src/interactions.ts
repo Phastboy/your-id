@@ -1,5 +1,4 @@
 import type { Sql } from 'postgres'
-import type { Elysia } from 'elysia'
 import {
   allowInsecureRequests, authorizationCodeGrant, buildAuthorizationUrl, calculatePKCECodeChallenge,
   discovery, randomNonce, randomPKCECodeVerifier, randomState,
@@ -10,7 +9,8 @@ import { checkEmailPage, confirmEmailPage, errorPage, expiredLinkPage, loginPage
 import { toNodeRequest, createNodeResponse } from './node-http-bridge'
 import type { IssuerStore } from './store'
 import type { IssuerConfig } from './config'
-import { clientForInteraction, createRecoveryContext, readRecoveryContext, signInView } from './sign-in-context'
+import type { AppRegistry } from './app-metadata'
+import { createRecoveryContext, readRecoveryContext, signInView } from './sign-in-context'
 
 const googleClients = new Map<string, Promise<any>>()
 function googleClient(config: IssuerConfig) {
@@ -37,6 +37,10 @@ function html(content: string, status = 200) {
   } })
 }
 
+function message(err: unknown) {
+  return err instanceof Error ? err.message : 'The app sign-in configuration could not be loaded.'
+}
+
 export function registerInteractions(
   app: any,
   provider: Provider,
@@ -44,16 +48,23 @@ export function registerInteractions(
   store: IssuerStore,
   sendMail: (to: string, subject: string, text: string, link: string) => Promise<void>,
   config: IssuerConfig,
+  registry: AppRegistry,
 ) {
   const defaultView = signInView(config)
-  const recoveryView = (uid: string, context: string) => signInView(config, readRecoveryContext(config, uid, context))
-  const forParams = (params: Record<string, unknown>) => signInView(config, clientForInteraction(config, params))
+
+  async function resolveClient(params: Record<string, unknown>) {
+    return registry.resolveInteractionClient(params.client_id, params.redirect_uri)
+  }
+
+  async function recoveryView(uid: string, context: string) {
+    return signInView(config, await readRecoveryContext(config, registry, uid, context))
+  }
 
   app.get('/interaction/:uid', async ({ params, query, request }: any) => {
     const token = String((query as any).token ?? '')
     if (token) {
       const context = String(query.context ?? '')
-      const view = recoveryView(params.uid, context)
+      const view = await recoveryView(params.uid, context)
       const pending = await store.peekMagicLink(sha256(token))
       if (pending && pending.interactionUid === params.uid) return html(confirmEmailPage(token, params.uid, view, context))
       return html(expiredLinkPage(view), 400)
@@ -66,8 +77,15 @@ export function registerInteractions(
     const { uid, prompt, params: oidcParams } = details
 
     if (prompt.name === 'login') {
+      let client
+      try {
+        client = await resolveClient(oidcParams)
+      } catch (err) {
+        console.error('sign-in metadata resolution failed', err)
+        return html(errorPage('Sign-in is unavailable', message(err), defaultView), 503)
+      }
       const googleEnabled = Boolean(config.googleClientId && config.googleClientSecret)
-      return html(loginPage(uid, forParams(oidcParams), googleEnabled))
+      return html(loginPage(uid, signInView(config, client), googleEnabled))
     }
 
     const grantId = details.grantId
@@ -89,7 +107,13 @@ export function registerInteractions(
     const details = await provider.interactionDetails(req, res).catch(() => null)
     if (!details) return html(errorPage('Sign-in session expired', 'Start sign-in again from your app.', defaultView), 400)
     const { uid } = details
-    const client = clientForInteraction(config, details.params)
+    let client
+    try {
+      client = await resolveClient(details.params)
+    } catch (err) {
+      console.error('sign-in metadata resolution failed', err)
+      return html(errorPage('Sign-in is unavailable', message(err), defaultView), 503)
+    }
     const view = signInView(config, client)
     const form = await formBody(request)
     const email = String(form.get('email') ?? '').trim().toLowerCase()
@@ -101,7 +125,7 @@ export function registerInteractions(
     await store.createMagicLink(email, sha256(token), uid, expiresAt)
     const verifyUrl = new URL(`/interaction/${encodeURIComponent(uid)}`, config.issuer)
     verifyUrl.searchParams.set('token', token)
-    const recovery = createRecoveryContext(config, uid, client)
+    const recovery = createRecoveryContext(config, uid, { clientId: client.client_id, redirectUri: details.params.redirect_uri as string })
     if (recovery) verifyUrl.searchParams.set('context', recovery)
     await sendMail(email, `Sign in to ${config.brandName}`, `Sign in: ${verifyUrl.href}`, verifyUrl.href)
     return html(checkEmailPage(email, view))
@@ -112,7 +136,14 @@ export function registerInteractions(
     const { res, done } = createNodeResponse()
     const details = await provider.interactionDetails(req, res).catch(() => null)
     const form = await formBody(request)
-    const view = details ? forParams(details.params) : recoveryView(params.uid, String(form.get('context') ?? ''))
+    const recoveryContext = String(form.get('context') ?? '')
+    let view = defaultView
+    if (details) {
+      try { view = signInView(config, await resolveClient(details.params)) }
+      catch { view = defaultView }
+    } else {
+      view = await recoveryView(params.uid, recoveryContext)
+    }
     if (!details) return html(errorPage('Sign-in session expired', 'Start sign-in again from your app.', view), 400)
     const { uid } = details
     const token = String(form.get('token') ?? '')
@@ -135,14 +166,21 @@ export function registerInteractions(
     const details = await provider.interactionDetails(req, res).catch(() => null)
     if (!details) return html(errorPage('Sign-in session expired', 'Start sign-in again from your app.', defaultView), 400)
     const { uid } = details
-    if (!config.googleClientId || !config.googleClientSecret) return html(errorPage('Google sign-in unavailable', 'Google sign-in is unavailable. Use an email link instead.', forParams(details.params)), 503)
-    const client = await googleClient(config)
+    let client
+    try {
+      client = await resolveClient(details.params)
+    } catch (err) {
+      console.error('sign-in metadata resolution failed', err)
+      return html(errorPage('Sign-in is unavailable', message(err), defaultView), 503)
+    }
+    if (!config.googleClientId || !config.googleClientSecret) return html(errorPage('Google sign-in unavailable', 'Google sign-in is unavailable. Use an email link instead.', signInView(config, client)), 503)
+    const oidcClient = await googleClient(config)
     const state = randomState()
     const nonce = randomNonce()
     const verifier = randomPKCECodeVerifier()
     const codeChallenge = await calculatePKCECodeChallenge(verifier)
     await db`INSERT INTO issuer.google_pending (state, interaction_uid, verifier, nonce, expires_at) VALUES (${state}, ${uid}, ${verifier}, ${nonce}, ${new Date(Date.now() + 10 * 60 * 1000)})`
-    const url = buildAuthorizationUrl(client, {
+    const url = buildAuthorizationUrl(oidcClient, {
       redirect_uri: config.googleRedirectUri,
       scope: 'openid email profile',
       state, nonce, code_challenge: codeChallenge, code_challenge_method: 'S256',
